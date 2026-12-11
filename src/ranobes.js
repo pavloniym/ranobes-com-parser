@@ -3,6 +3,7 @@ import { load } from 'cheerio';
 
 const blockTags = new Set(['p', 'div', 'blockquote', 'li', 'ul', 'ol', 'h2', 'h3', 'h4', 'aside', 'section']);
 const genreCodes = {
+  'боевик': 'sf_action',
   'комедия': 'humor',
   'приключения': 'adventure',
   'ужасы': 'sf_horror',
@@ -50,8 +51,8 @@ export function siteUrl(value, base) {
   return url.href;
 }
 
-export async function fetchPage(url) {
-  const request = () => fetch(url, { signal: AbortSignal.timeout(30_000) });
+export async function fetchPage(url, headers) {
+  const request = () => fetch(url, { headers, signal: AbortSignal.timeout(30_000) });
   let response = await request();
   if (response.status === 429 || response.status === 503) {
     const retryAfter = response.headers.get('retry-after');
@@ -59,7 +60,7 @@ export async function fetchPage(url) {
       ? Number(retryAfter) * 1000 : Date.parse(retryAfter) - Date.now();
     if (Number.isFinite(delay) && delay <= 300_000) {
       const wait = Math.max(1000, delay);
-      console.log(`Ranobes вернул HTTP ${response.status}. Повтор через ${Math.ceil(wait / 1000)} с.`);
+      console.log(`Сервер вернул HTTP ${response.status}. Повтор через ${Math.ceil(wait / 1000)} с.`);
       await response.body?.cancel();
       await sleep(wait);
       response = await request();
@@ -73,20 +74,13 @@ export async function fetchPage(url) {
   return response;
 }
 
-function editorComments($, editors) {
-  const comments = [];
-  $('#dle-comments-list .comment[itemtype$="/Comment"]').each((_, node) => {
-    const comment = $(node);
-    const profile = comment.find('[itemprop="author"] a[href*="/user/"]').first();
-    const name = normalize(profile.text());
-    const role = editors.get(name.toLowerCase());
-    if (!role) return;
-    const content = comment.find('.cm-text[itemprop="text"]').first().clone();
-    content.find(unwantedSelector).remove();
-    const paragraphs = readParagraphs(content.toArray());
-    if (paragraphs.length) comments.push({ title: `Комментарий (${role}: ${name})`, paragraphs });
-  });
-  return comments;
+export function mapGenres(labels) {
+  const genres = [...new Set(labels.map(label => genreCodes[label.toLowerCase()]).filter(Boolean))];
+  return genres.length ? genres : ['unrecognised'];
+}
+
+export function mapLanguage(name) {
+  return languageCodes[name?.toLowerCase()];
 }
 
 export function parseBook(html, url) {
@@ -106,10 +100,9 @@ export function parseBook(html, url) {
   const publishers = links('a[href*="/publisher/"]');
   const year = links('a[href*="/tags/year/"]').find(value => /^\d{4}$/u.test(value));
   const sourceLanguageName = links('a[href*="/tags/languages/"]')[0];
-  const sourceLanguage = languageCodes[sourceLanguageName?.toLowerCase()];
+  const sourceLanguage = mapLanguage(sourceLanguageName);
   const genreLabels = $('[data-tv-field="genre"] a[href*="/tags/genre/"]').toArray()
     .map(node => normalize($(node).text())).filter(Boolean);
-  const genres = [...new Set(genreLabels.map(label => genreCodes[label.toLowerCase()]).filter(Boolean))];
   const events = $('[data-tv-field="events"] a[href*="/tags/events/"]').toArray()
     .map(node => normalize($(node).text())).filter(Boolean);
   const keywords = [...new Set([...genreLabels, ...events, ...(meta('news_keywords') ?? '')
@@ -119,19 +112,13 @@ export function parseBook(html, url) {
   const annotation = readParagraphs(description.toArray());
   if (!annotation.length && meta('description')) annotation.push(meta('description'));
 
-  const editors = new Map([
-    ...authors.map(name => [name.toLowerCase(), 'автор']),
-    ...translators.map(name => [name.toLowerCase(), 'переводчик']),
-  ]);
   return {
     url: siteUrl(meta('url') || url, url),
     title, originalTitle, authors, translators, publishers, year, sourceLanguageName,
-    sourceLanguage, genres: genres.length ? genres : ['unrecognised'], genreLabels, keywords,
+    sourceLanguage, genres: mapGenres(genreLabels), genreLabels, keywords,
     language: $('html').attr('lang') || 'ru',
     annotation,
     cover: meta('image') || $('.fs-poster-hit').attr('src'),
-    editors,
-    comments: editorComments($, editors),
   };
 }
 
@@ -208,7 +195,7 @@ function linkNumberedNotes(paragraphs, notes, marks, chapterNumber) {
   return remaining.length ? linked.concat(paragraphs[start], remaining) : linked;
 }
 
-export function parseChapter(html, url, editors) {
+export function parseChapter(html, url) {
   const $ = load(html);
   const heading = $('h1[itemprop="headline"]').first();
   const seriesLink = heading.find('a[rel="up"]').attr('href');
@@ -220,7 +207,14 @@ export function parseChapter(html, url, editors) {
     throw new Error(`Не удалось определить номер главы по заголовку «${title}»: ${url}`);
   }
 
-  const article = $('#arrticle');
+  return {
+    ...readChapterContent($, $('#arrticle'), number, title, url),
+    seriesUrl: seriesLink && siteUrl(seriesLink, url),
+    next: $('a#next[rel="next"]').attr('href'),
+  };
+}
+
+export function readChapterContent($, article, number, title, url) {
   if (article.length !== 1) throw new Error(`Не найден текст главы ${number}: ${url}`);
   const extra = article.siblings(`${annotationSelector}, ${editorialSelector}`);
   const contentNodes = article.add(extra);
@@ -239,8 +233,5 @@ export function parseChapter(html, url, editors) {
   linked.push(...readParagraphs(editorial.toArray(), references));
   return {
     number, title, paragraphs: linked, annotation, notes, marks,
-    seriesUrl: seriesLink && siteUrl(seriesLink, url),
-    next: $('a#next[rel="next"]').attr('href'),
-    comments: editorComments($, editors),
   };
 }

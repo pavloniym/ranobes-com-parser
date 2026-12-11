@@ -6,6 +6,18 @@ import { stdin, stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fetchPage, parseBook, parseChapter, siteUrl } from './ranobes.js';
 import { createBookFolder, readJson, readOptional, writeAtomic } from './book-storage.js';
+import { isRanobeLib, loadRanobeLibBook, loadRanobeLibChapter, ranobeLibUrl } from './ranobelib.js';
+
+function sourceUrl(value, base) {
+  const url = new URL(value, base);
+  return isRanobeLib(url) ? ranobeLibUrl(url) : siteUrl(url);
+}
+
+async function loadBook(url) {
+  if (isRanobeLib(url)) return loadRanobeLibBook(url);
+  const response = await fetchPage(url);
+  return parseBook(await response.text(), siteUrl(response.url));
+}
 
 function escapeXml(value) {
   return String(value)
@@ -36,18 +48,13 @@ function people(tag, names) {
 }
 
 function textChapter(chapter) {
-  const { title, annotation, paragraphs, notes, marks, comments } = chapter;
+  const { title, annotation, paragraphs, notes, marks } = chapter;
   const lines = [title, ...annotation, ...paragraphs];
-  for (const comment of comments) lines.push(comment.title, ...comment.paragraphs);
   if (notes.length) {
     lines.push('Примечания');
     for (const note of notes) lines.push(`${note.referenceLabel} ${note.paragraphs.join('\n\n')}`);
   }
   return lines.join('\n\n').replace(/\u0000(\d+)\u0000/gu, (_, index) => marks[Number(index)].label) + '\n';
-}
-
-function commentsXml(comments) {
-  return comments.map(comment => element('subtitle', comment.title) + paragraphXml(comment.paragraphs)).join('');
 }
 
 async function readCover(setting, book, folder) {
@@ -65,7 +72,8 @@ async function readCover(setting, book, folder) {
 async function downloadCover(setting, book) {
   if (setting === 'auto') {
     if (!book.cover) throw new Error('В карточке нет обложки. Укажи путь к локальному JPEG или PNG.');
-    const response = await fetchPage(new URL(book.cover, book.url));
+    const headers = isRanobeLib(book.url) ? { Referer: `${new URL(book.url).origin}/` } : undefined;
+    const response = await fetchPage(new URL(book.cover, book.url), headers);
     return Buffer.from(await response.arrayBuffer());
   }
   return readFile(setting);
@@ -111,19 +119,19 @@ async function readBookOptions() {
     return number;
   }
 
-  function ranobesUrl(value) {
+  function inputUrl(value) {
     if (!URL.canParse(value)) throw new Error('Введи полный URL страницы.');
-    return siteUrl(value);
+    return sourceUrl(value);
   }
 
   try {
-    const bookUrl = await ask('Ссылка Ranobes на страницу произведения', { parse: ranobesUrl });
-    const bookResponse = await fetchPage(bookUrl);
-    const metadata = parseBook(await bookResponse.text(), siteUrl(bookResponse.url));
+    const bookUrl = await ask('Ссылка Ranobes или RanobeLib на страницу произведения', { parse: inputUrl });
+    const metadata = await loadBook(bookUrl);
     console.log(`Произведение: ${metadata.title}${metadata.authors.length ? ` · ${metadata.authors.join(', ')}` : ''}`);
 
-    const startUrl = await ask('Ссылка Ranobes на первую главу тома', { parse: ranobesUrl });
+    const startUrl = await ask('Ссылка на первую главу тома', { parse: inputUrl });
     const first = await downloadChapter(startUrl, metadata);
+    if (first.translators) metadata.translators = first.translators;
     console.log(`Начальная глава: ${first.chapter.number}`);
     const to = await ask('Номер конечной главы', { parse: value => integer(value, first.chapter.number) });
     const volumeNumber = await ask('Номер тома (Enter — пропустить)', {
@@ -158,9 +166,15 @@ async function readBookOptions() {
 }
 
 async function downloadChapter(url, metadata) {
+  const fromLib = isRanobeLib(url);
+  if (fromLib !== isRanobeLib(metadata.url)) {
+    throw new Error('Ссылки на произведение и главу должны быть с одного сайта.');
+  }
+  if (fromLib) return loadRanobeLibChapter(url, metadata);
+
   const response = await fetchPage(url);
   const pageUrl = siteUrl(response.url);
-  const chapter = parseChapter(await response.text(), pageUrl, metadata.editors);
+  const chapter = parseChapter(await response.text(), pageUrl);
   if (chapter.seriesUrl !== metadata.url) {
     throw new Error(`Глава ${chapter.number} не относится к выбранному произведению: ${pageUrl}`);
   }
@@ -198,7 +212,7 @@ async function startBook(options) {
     from: first.chapter.number,
     firstUrl: first.pageUrl,
     cover: cover === false || cover === 'auto' ? cover : resolve(cover),
-    metadata: { ...metadata, editors: [...metadata.editors] },
+    metadata,
   };
   await writeAtomic(join(folder, 'book.json'), JSON.stringify(config, null, 2) + '\n');
   console.log(`Книга №${id} · ${folder}`);
@@ -228,15 +242,12 @@ async function resumeBook(id, root = 'dist') {
 
 async function buildBook(folder, config) {
   const { firstUrl, from, title, volumeNumber, fileName, to, date, documentId } = config;
-  const metadata = { ...config.metadata, editors: new Map(config.metadata.editors) };
+  const { metadata } = config;
   const cover = await readCover(config.cover, metadata, folder);
   const textDir = join(folder, 'txt');
   await mkdir(textDir, { recursive: true });
   const sections = [];
   const notes = [];
-  if (metadata.comments.length) {
-    sections.push(`<section><title><p>Комментарии к произведению</p></title>${commentsXml(metadata.comments)}</section>`);
-  }
 
   let previous;
   let downloaded = false;
@@ -256,9 +267,9 @@ async function buildBook(folder, config) {
           if (previous.chapter.next) await sleep(config.delayMs);
         }
         if (!previous.chapter.next) throw new Error(`После главы ${number - 1} нет ссылки на следующую главу.`);
-        url = siteUrl(previous.chapter.next, previous.pageUrl);
+        url = sourceUrl(previous.chapter.next, previous.pageUrl);
       }
-      entry = await saveChapter(folder, number, await downloadChapter(siteUrl(url), metadata));
+      entry = await saveChapter(folder, number, await downloadChapter(sourceUrl(url), metadata));
       downloaded = true;
       console.log(`Глава ${number} · ${entry.chapter.paragraphs.length} абз.`);
     }
@@ -268,10 +279,15 @@ async function buildBook(folder, config) {
     }
 
     const path = join(textDir, `${String(number).padStart(String(to).length, '0')}.txt`);
-    await writeAtomic(path, textChapter(chapter), { createOnly: true });
+    const text = textChapter(chapter);
+    // Older checkpoints may have included discussion posts in their TXT exports.
+    const existing = chapter.comments?.length ? await readOptional(path, 'utf8') : undefined;
+    if (existing !== text) {
+      await writeAtomic(path, text, { createOnly: existing === undefined });
+    }
     const annotation = chapter.annotation.length
       ? `<annotation>${paragraphXml(chapter.annotation, chapter.marks)}</annotation>` : '';
-    sections.push(`<section id="chapter-${number}"><title>${element('p', chapter.title)}</title>${annotation}${paragraphXml(chapter.paragraphs, chapter.marks)}${commentsXml(chapter.comments)}</section>`);
+    sections.push(`<section id="chapter-${number}"><title>${element('p', chapter.title)}</title>${annotation}${paragraphXml(chapter.paragraphs, chapter.marks)}</section>`);
     notes.push(...chapter.notes);
     previous = entry;
   }
@@ -293,12 +309,13 @@ async function buildBook(folder, config) {
     metadata.publishers.length && element('publisher', metadata.publishers.join(', ')),
     metadata.year && element('year', metadata.year),
   ].filter(Boolean).join('');
+  const source = metadata.source ?? 'Ranobes';
   const customInfo = [
-    ['Название произведения на Ranobes', metadata.title],
-    ['Жанры на Ranobes', metadata.genreLabels.join(', ')],
-    ['Язык оригинала на Ranobes', metadata.sourceLanguageName],
+    [`Название произведения на ${source}`, metadata.title],
+    [`Жанры на ${source}`, metadata.genreLabels.join(', ')],
+    [`Язык оригинала на ${source}`, metadata.sourceLanguageName],
   ].filter(([, value]) => value).map(([field, value]) => (
-    `<custom-info info-type="${field}">${escapeXml(value)}</custom-info>`
+    `<custom-info info-type="${escapeXml(field)}">${escapeXml(value)}</custom-info>`
   )).join('\n');
   const notesBody = notes.length
     ? `<body name="notes"><title><p>Примечания</p></title>${notes.map(note =>

@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
 import { basename, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { stdin, stdout } from 'node:process';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fetchPage, parseBook, parseChapter, siteUrl } from './ranobes.js';
+import { createBookFolder, readJson, readOptional, writeAtomic } from './book-storage.js';
 
 function escapeXml(value) {
   return String(value)
@@ -49,16 +50,28 @@ function commentsXml(comments) {
   return comments.map(comment => element('subtitle', comment.title) + paragraphXml(comment.paragraphs)).join('');
 }
 
-async function readCover(setting, book) {
+async function readCover(setting, book, folder) {
   if (setting === false) return;
-  let bytes;
+  const path = join(folder, '.state', 'cover');
+  let bytes = await readOptional(path);
+  if (!bytes) {
+    const downloaded = await downloadCover(setting, book);
+    coverInfo(downloaded);
+    bytes = await writeAtomic(path, downloaded, { createOnly: true }) ? downloaded : await readFile(path);
+  }
+  return coverInfo(bytes);
+}
+
+async function downloadCover(setting, book) {
   if (setting === 'auto') {
     if (!book.cover) throw new Error('В карточке нет обложки. Укажи путь к локальному JPEG или PNG.');
     const response = await fetchPage(new URL(book.cover, book.url));
-    bytes = Buffer.from(await response.arrayBuffer());
-  } else {
-    bytes = await readFile(setting);
+    return Buffer.from(await response.arrayBuffer());
   }
+  return readFile(setting);
+}
+
+function coverInfo(bytes) {
   if (bytes.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) {
     return { id: 'cover.jpg', type: 'image/jpeg', bytes };
   }
@@ -68,14 +81,9 @@ async function readCover(setting, book) {
   throw new Error('Для обложки FB2 нужен файл JPEG или PNG.');
 }
 
-async function writeAtomic(path, contents) {
-  const temporary = `${path}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporary, contents);
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
+function isFb2FileName(value) {
+  return typeof value === 'string' && basename(value) === value
+    && !/[\\\p{Cc}]/u.test(value) && /^.+\.fb2$/iu.test(value);
 }
 
 async function readBookOptions() {
@@ -133,7 +141,7 @@ async function readBookOptions() {
     const fileName = await ask('Имя выходного файла', {
       fallback: `${safeTitle}.fb2`,
       parse: value => {
-        if (basename(value) !== value || /[\\\p{Cc}]/u.test(value) || !/^.+\.fb2$/iu.test(value)) {
+        if (!isFb2FileName(value)) {
           throw new Error('Укажи имя файла с расширением .fb2.');
         }
         return value;
@@ -159,43 +167,115 @@ async function downloadChapter(url, metadata) {
   return { chapter, pageUrl };
 }
 
-async function build(config) {
-  const { metadata, first, title, volumeNumber, fileName, to } = config;
-  const output = resolve(config.outputDir);
-  const textDir = join(output, 'txt');
-  const cover = await readCover(config.cover, metadata);
-  await mkdir(textDir, { recursive: true });
+function checkpointPath(folder, number) {
+  return join(folder, '.state', `${number}.json`);
+}
 
-  const firstUrl = first.pageUrl;
-  const from = first.chapter.number;
+async function readChapter(folder, number) {
+  const path = checkpointPath(folder, number);
+  const contents = await readOptional(path, 'utf8');
+  return contents === undefined ? undefined : readJson(path, contents);
+}
+
+async function saveChapter(folder, number, entry) {
+  if (entry.chapter.number !== number) {
+    throw new Error(`Ожидалась глава ${number}, получена глава ${entry.chapter.number}: ${entry.pageUrl}`);
+  }
+  const created = await writeAtomic(checkpointPath(folder, number), JSON.stringify(entry), { createOnly: true });
+  return created ? entry : await readChapter(folder, number);
+}
+
+async function startBook(options) {
+  const { outputDir, first, metadata, cover, ...settings } = options;
+  const root = resolve(outputDir);
+  const { id, folder } = await createBookFolder(root);
+  const config = {
+    ...settings,
+    version: 1,
+    id,
+    documentId: randomUUID(),
+    date: new Date().toISOString().slice(0, 10),
+    from: first.chapter.number,
+    firstUrl: first.pageUrl,
+    cover: cover === false || cover === 'auto' ? cover : resolve(cover),
+    metadata: { ...metadata, editors: [...metadata.editors] },
+  };
+  await writeAtomic(join(folder, 'book.json'), JSON.stringify(config, null, 2) + '\n');
+  console.log(`Книга №${id} · ${folder}`);
+  const rootArgument = root === resolve('dist') ? '' : ` '${root.replaceAll("'", "'\\''")}'`;
+  console.log(`Продолжить: npm run resume-book -- ${id}${rootArgument}`);
+  await saveChapter(folder, config.from, first);
+  await buildBook(folder, config);
+}
+
+async function resumeBook(id, root = 'dist') {
+  if (!/^[1-9]\d*$/u.test(id ?? '') || !Number.isSafeInteger(Number(id))) {
+    throw new Error('Запуск: npm run resume-book -- <номер книги> [каталог книг]');
+  }
+  const folder = resolve(root, id);
+  const path = join(folder, 'book.json');
+  const contents = await readOptional(path, 'utf8');
+  if (contents === undefined) throw new Error(`Не найдена книга №${id}: ${path}`);
+  const config = readJson(path, contents);
+  if (config?.version !== 1 || config.id !== Number(id) || !isFb2FileName(config.fileName)
+    || !Number.isSafeInteger(config.from) || !Number.isSafeInteger(config.to)
+    || config.from < 1 || config.to < config.from) {
+    throw new Error(`Неподдерживаемое состояние книги: ${path}`);
+  }
+  console.log(`Книга №${id} · ${folder}`);
+  await buildBook(folder, config);
+}
+
+async function buildBook(folder, config) {
+  const { firstUrl, from, title, volumeNumber, fileName, to, date, documentId } = config;
+  const metadata = { ...config.metadata, editors: new Map(config.metadata.editors) };
+  const cover = await readCover(config.cover, metadata, folder);
+  const textDir = join(folder, 'txt');
+  await mkdir(textDir, { recursive: true });
   const sections = [];
   const notes = [];
   if (metadata.comments.length) {
     sections.push(`<section><title><p>Комментарии к произведению</p></title>${commentsXml(metadata.comments)}</section>`);
   }
 
-  let { chapter, pageUrl } = first;
+  let previous;
+  let downloaded = false;
   for (let number = from; number <= to; number++) {
+    let entry = await readChapter(folder, number);
+    if (!entry) {
+      if (!downloaded) console.log(`Загрузка с главы ${number}.`);
+      let url = firstUrl;
+      if (previous) {
+        await sleep(config.delayMs);
+        if (!previous.chapter.next && !downloaded) {
+          const refreshed = await downloadChapter(previous.pageUrl, metadata);
+          if (refreshed.chapter.number !== previous.chapter.number) {
+            throw new Error(`Ожидалась глава ${previous.chapter.number}, получена глава ${refreshed.chapter.number}: ${refreshed.pageUrl}`);
+          }
+          previous = refreshed;
+          if (previous.chapter.next) await sleep(config.delayMs);
+        }
+        if (!previous.chapter.next) throw new Error(`После главы ${number - 1} нет ссылки на следующую главу.`);
+        url = siteUrl(previous.chapter.next, previous.pageUrl);
+      }
+      entry = await saveChapter(folder, number, await downloadChapter(siteUrl(url), metadata));
+      downloaded = true;
+      console.log(`Глава ${number} · ${entry.chapter.paragraphs.length} абз.`);
+    }
+    const { chapter } = entry;
     if (chapter.number !== number) {
-      throw new Error(`Ожидалась глава ${number}, получена глава ${chapter.number}: ${pageUrl}`);
+      throw new Error(`Повреждено состояние главы ${number}: ${checkpointPath(folder, number)}`);
     }
 
     const path = join(textDir, `${String(number).padStart(String(to).length, '0')}.txt`);
-    await writeAtomic(path, textChapter(chapter));
+    await writeAtomic(path, textChapter(chapter), { createOnly: true });
     const annotation = chapter.annotation.length
       ? `<annotation>${paragraphXml(chapter.annotation, chapter.marks)}</annotation>` : '';
     sections.push(`<section id="chapter-${number}"><title>${element('p', chapter.title)}</title>${annotation}${paragraphXml(chapter.paragraphs, chapter.marks)}${commentsXml(chapter.comments)}</section>`);
     notes.push(...chapter.notes);
-    console.log(`Глава ${number} · ${chapter.paragraphs.length} абз.`);
-
-    if (number < to) {
-      if (!chapter.next) throw new Error(`После главы ${number} нет ссылки на следующую главу.`);
-      await sleep(config.delayMs);
-      ({ chapter, pageUrl } = await downloadChapter(siteUrl(chapter.next, pageUrl), metadata));
-    }
+    previous = entry;
   }
 
-  const date = new Date().toISOString().slice(0, 10);
   const titleInfo = [
     metadata.genres.map(genre => element('genre', genre)).join(''),
     people('author', metadata.authors.length ? metadata.authors : ['Не указан']),
@@ -238,7 +318,7 @@ ${titleInfo}
 <program-used>ranobes-com-parser</program-used>
 <date value="${date}">${date}</date>
 ${[metadata.url, firstUrl].map(link => element('src-url', link)).join('\n')}
-${element('id', randomUUID())}
+${element('id', documentId)}
 <version>1.0</version>
 </document-info>
 ${publishFields ? `<publish-info>${publishFields}</publish-info>` : ''}
@@ -250,13 +330,20 @@ ${sections.join('\n')}
 </body>
 ${notesBody}${binary}</FictionBook>
 `;
-  const bookPath = join(output, fileName);
+  const bookPath = join(folder, fileName);
   await writeAtomic(bookPath, book);
   console.log(`FB2 · ${to - from + 1} гл. · ${bookPath}`);
 }
 
 try {
-  await build(await readBookOptions());
+  const [command, ...args] = process.argv.slice(2);
+  if (command === 'resume') {
+    await resumeBook(...args);
+  } else if (command === undefined) {
+    await startBook(await readBookOptions());
+  } else {
+    throw new Error('Запуск: npm run build-book или npm run resume-book -- <номер книги> [каталог книг]');
+  }
 } catch (error) {
   console.error(error.message);
   process.exitCode = 1;

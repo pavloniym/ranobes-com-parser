@@ -7,7 +7,8 @@
     "node": ">=22"
   },
   "scripts": {
-    "build-book": "node src/build-book.js"
+    "build-book": "node src/build-book.js",
+    "resume-book": "node src/build-book.js resume"
   },
   "dependencies": {
     "cheerio": "^1.2.0"
